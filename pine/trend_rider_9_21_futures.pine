@@ -1,0 +1,411 @@
+// =====================================================================================
+//  TREND RIDER 9/21  —  Automated Futures Trend-Following Strategy
+//  Pine Script v5  |  Built for ES / MES / NQ / MNQ / MBT / MET and friends
+// -------------------------------------------------------------------------------------
+//  WHAT THIS DOES
+//    * 9 EMA / 21 EMA crossover on bar CLOSE (no repaint — signals are confirmed).
+//    * Always-in-the-market style: a cross flips you (close opposite, open new).
+//    * Hard tick-based Stop Loss + Take Profit armed the instant a position opens.
+//    * Session window filter + auto-flatten so you never hold past your cutoff.
+//    * Prop-firm guardrails: min-hold-time, trade cooldown, max trades/day,
+//      daily loss limit and daily profit lockout. (Anti "HFT / micro-scalping" flags.)
+//    * Emits PineConnector-ready webhook strings on EVERY order fill.
+//
+//  >>> READ THIS BEFORE YOU GO LIVE <<<
+//    1. Paste your bridge License ID in the "WEBHOOK / BRIDGE" input group below
+//       (input name: "Bridge License ID"). You do NOT need to edit code to do it.
+//    2. Create the TradingView alert with:
+//          Condition        : this strategy
+//          Trigger          : "Order fills only"
+//          Message          : {{strategy.order.alert_message}}
+//          Webhook URL      : your bridge's endpoint (see BRIDGE NOTES at bottom)
+//       That single alert handles entries, reversals, stops, targets and flattens.
+//    3. Backtest assumptions: orders fill on the OPEN of the bar after the signal
+//       (Pine default). Commission + slippage are pre-set — tune them to your broker.
+// =====================================================================================
+
+//@version=5
+strategy(
+     title                 = "Trend Rider 9/21 — Futures Auto Bot",
+     shorttitle            = "TR 9/21",
+     overlay               = true,
+     pyramiding            = 0,                                   // one position at a time, period
+     initial_capital       = 50000,                               // $50,000 account baseline
+     currency              = currency.USD,
+     default_qty_type      = strategy.fixed,
+     default_qty_value     = 1,
+     commission_type       = strategy.commission.cash_per_contract,
+     commission_value      = 2.50,                                // ~RT commission per contract, edit to your broker
+     slippage              = 1,                                   // in TICKS
+     calc_on_every_tick    = false,                               // bar-close logic only = no repaint
+     close_entries_rule    = "ANY",
+     margin_long           = 0,
+     margin_short          = 0)
+
+
+// =====================================================================================
+//  1. INPUTS
+// =====================================================================================
+
+// ---------- Strategy core ----------
+var string GRP_CORE = "① Strategy Core"
+fastLen   = input.int(9,  "Fast EMA Length",  minval = 1, group = GRP_CORE, tooltip = "Default 9. The trigger line.")
+slowLen   = input.int(21, "Slow EMA Length",  minval = 2, group = GRP_CORE, tooltip = "Default 21. The trend line.")
+srcPrice  = input.source(close, "EMA Source", group = GRP_CORE)
+allowLong  = input.bool(true, "Allow Long Entries",  group = GRP_CORE, inline = "dir")
+allowShort = input.bool(true, "Allow Short Entries", group = GRP_CORE, inline = "dir")
+
+// ---------- Position sizing ----------
+var string GRP_SIZE = "② Position Sizing"
+contracts    = input.int(1, "Contracts per Trade", minval = 1, group = GRP_SIZE,
+     tooltip = "Number of futures contracts. This value is also pushed to the webhook as the order size.")
+accountSize  = input.float(50000, "Account Size ($)", minval = 1, step = 1000, group = GRP_SIZE,
+     tooltip = "Used ONLY for the on-chart risk dashboard (% of account at risk).")
+tickValue    = input.float(12.50, "Dollar Value per Tick ($)", minval = 0.0001, step = 0.01, group = GRP_SIZE,
+     tooltip = "ES = 12.50 | MES = 1.25 | NQ = 5.00 | MNQ = 0.50 | MBT = 0.50 | CL = 10.00. Check your contract spec.")
+
+// ---------- Risk management ----------
+var string GRP_RISK = "③ Risk Management (Hard Brackets)"
+useStop      = input.bool(true, "Use Hard Stop Loss",   group = GRP_RISK, inline = "sl")
+stopTicks    = input.int(40, "SL (ticks)", minval = 1,  group = GRP_RISK, inline = "sl",
+     tooltip = "Fixed stop distance in TICKS from average entry price. Armed the moment you're filled.")
+useTarget    = input.bool(true, "Use Take Profit",      group = GRP_RISK, inline = "tp")
+targetTicks  = input.int(80, "TP (ticks)", minval = 1,  group = GRP_RISK, inline = "tp",
+     tooltip = "Fixed profit target in TICKS from average entry price.")
+useBreakeven = input.bool(false, "Move Stop to Breakeven After (ticks)", group = GRP_RISK, inline = "be")
+beTrigger    = input.int(40, "", minval = 1, group = GRP_RISK, inline = "be")
+beOffset     = input.int(2,  "Breakeven Offset (ticks)", minval = 0, group = GRP_RISK,
+     tooltip = "Ticks past entry to park the breakeven stop so commission doesn't eat you.")
+
+// ---------- Session / time filter ----------
+var string GRP_TIME = "④ Time Filter & Auto-Flatten"
+useSession   = input.bool(true, "Restrict Trading to Session Window", group = GRP_TIME)
+tradeSess    = input.session("0945-1545", "Entry Window (HHMM-HHMM)", group = GRP_TIME,
+     tooltip = "Default 09:45–15:45 exchange-local. Skips the open auction chaos and the close.")
+tzInput      = input.string("America/New_York", "Timezone", group = GRP_TIME,
+     options = ["America/New_York", "America/Chicago", "America/Los_Angeles", "UTC", "Europe/London", "Asia/Tokyo"])
+flattenEOD   = input.bool(true, "Auto-Flatten When Window Closes", group = GRP_TIME,
+     tooltip = "Market-closes every open position the first bar outside the entry window. No overnight surprises.")
+tradeDays    = input.string("Mon-Fri", "Trading Days", options = ["Mon-Fri", "All Days"], group = GRP_TIME)
+
+// ---------- Prop-firm / compliance guardrails ----------
+var string GRP_GUARD = "⑤ Prop-Firm Guardrails (Anti-HFT / Anti-Scalp)"
+minHoldBars    = input.int(3, "Minimum Hold Time (bars)", minval = 0, group = GRP_GUARD,
+     tooltip = "Blocks an EMA-cross REVERSAL until the position has been open this many bars. Your hard SL/TP still fire instantly — safety is never delayed. This is what keeps you off the 'micro-scalping' radar.")
+cooldownBars   = input.int(2, "Cooldown After Exit (bars)", minval = 0, group = GRP_GUARD,
+     tooltip = "Bars to sit on your hands after a flat before a new entry is allowed.")
+maxTradesDay   = input.int(6, "Max Trades per Day", minval = 1, group = GRP_GUARD,
+     tooltip = "Hard cap on entries per session day. Overtrading is how accounts die.")
+useDailyLoss   = input.bool(true, "Daily Loss Limit ($)", group = GRP_GUARD, inline = "dl")
+dailyLossLimit = input.float(1000, "", minval = 1, step = 50, group = GRP_GUARD, inline = "dl",
+     tooltip = "Hit this drawdown on the day and the bot flattens + locks out until tomorrow.")
+useDailyGoal   = input.bool(false, "Daily Profit Lockout ($)", group = GRP_GUARD, inline = "dg")
+dailyGoal      = input.float(1500, "", minval = 1, step = 50, group = GRP_GUARD, inline = "dg",
+     tooltip = "Green is green. Hit the number, stop trading for the day.")
+
+// ---------- Webhook / bridge ----------
+var string GRP_HOOK = "⑥ Webhook / Bridge Automation"
+// ┌───────────────────────────────────────────────────────────────────────────────────┐
+// │  *** PASTE YOUR BRIDGE CREDENTIALS HERE (in the input box on the chart) ***        │
+// │  PineConnector : your numeric License ID, e.g. 6001234567                          │
+// │  PickMyTrade / TradersPost : see BRIDGE NOTES at the bottom of this file.          │
+// │  NEVER commit a real license ID to a public repo. Keep it in the input, not code.  │
+// └───────────────────────────────────────────────────────────────────────────────────┘
+bridgeID     = input.string("YOUR_LICENSE_ID_HERE", "Bridge License ID", group = GRP_HOOK,
+     tooltip = "PineConnector License ID. Leave the placeholder while backtesting.")
+symbolOverride = input.string("", "Broker Symbol Override", group = GRP_HOOK,
+     tooltip = "Blank = use the chart's ticker. Set this when your broker's symbol differs from TradingView's (e.g. chart 'ES1!' but broker wants 'ESZ2025').")
+riskLabel    = input.string("", "PineConnector risk= Override", group = GRP_HOOK,
+     tooltip = "Blank = send the contract count from '② Position Sizing'. Override only if your bridge expects lots/risk% instead of contracts.")
+tradeComment = input.string("TR921", "Order Comment / Magic Tag", group = GRP_HOOK,
+     tooltip = "Shows up in your broker's order comment. Handy for filtering fills by strategy.")
+
+// ---------- Cosmetics ----------
+var string GRP_UI = "⑦ Display"
+showEmas     = input.bool(true, "Plot EMAs",             group = GRP_UI)
+showSessBg   = input.bool(true, "Shade Session Window",  group = GRP_UI)
+showLevels   = input.bool(true, "Plot Live SL/TP Lines", group = GRP_UI)
+showTable    = input.bool(true, "Show Risk Dashboard",   group = GRP_UI)
+
+
+// =====================================================================================
+//  2. INDICATOR MATH
+// =====================================================================================
+
+emaFast = ta.ema(srcPrice, fastLen)
+emaSlow = ta.ema(srcPrice, slowLen)
+
+// Raw crossover signals, confirmed on bar close.
+crossUp   = ta.crossover(emaFast,  emaSlow)
+crossDown = ta.crossunder(emaFast, emaSlow)
+
+// Tick -> price conversion. syminfo.mintick is the instrument's true tick size
+// (ES = 0.25, MNQ = 0.25, MBT = 5.0, CL = 0.01 ...). Never hardcode this.
+tick        = syminfo.mintick
+stopOffset  = stopTicks   * tick
+tpOffset    = targetTicks * tick
+beTrigPrice = beTrigger   * tick
+beOffPrice  = beOffset    * tick
+
+
+// =====================================================================================
+//  3. TIME FILTER
+// =====================================================================================
+
+// time() returns na when the current bar is outside the requested session.
+inWindow  = useSession ? not na(time(timeframe.period, tradeSess, tzInput)) : true
+dayOk     = tradeDays == "All Days" ? true : (dayofweek != dayofweek.saturday and dayofweek != dayofweek.sunday)
+sessionOk = inWindow and dayOk
+
+// First bar that steps OUTSIDE the window = flatten trigger.
+windowJustClosed = flattenEOD and not sessionOk and sessionOk[1]
+
+
+// =====================================================================================
+//  4. DAILY BOOKKEEPING & GUARDRAILS
+// =====================================================================================
+
+newDay = ta.change(time("D")) != 0
+
+var float dayStartEquity = na
+var int   tradesToday    = 0
+var bool  dayLockedOut   = false
+
+if newDay or na(dayStartEquity)
+    dayStartEquity := strategy.equity
+    tradesToday    := 0
+    dayLockedOut   := false
+
+dayPnl = strategy.equity - dayStartEquity
+
+// Trip the breakers.
+lossBreached = useDailyLoss and dayPnl <= -dailyLossLimit
+goalBreached = useDailyGoal and dayPnl >=  dailyGoal
+if lossBreached or goalBreached
+    dayLockedOut := true
+
+// Track entry bar so we can enforce a minimum hold. math.sign() catches direct
+// reversals (position flips from +1 to -1 without ever touching zero).
+var int entryBar = na
+var int exitBar  = na
+posSign = math.sign(strategy.position_size)
+if ta.change(posSign) != 0 and posSign != 0
+    entryBar := bar_index
+if posSign == 0 and posSign[1] != 0
+    exitBar := bar_index
+
+barsHeld     = na(entryBar) ? 999 : bar_index - entryBar
+barsSinceOut = na(exitBar)  ? 999 : bar_index - exitBar
+
+isFlat  = strategy.position_size == 0
+isLong  = strategy.position_size > 0
+isShort = strategy.position_size < 0
+
+// A brand-new entry needs: session open, not locked out, trade budget left, cooldown served.
+canOpenNew = sessionOk and not dayLockedOut and tradesToday < maxTradesDay and (isFlat ? barsSinceOut >= cooldownBars : true)
+
+// A reversal additionally needs the minimum hold to have elapsed.
+canReverse = barsHeld >= minHoldBars
+
+longSignal  = crossUp   and allowLong  and canOpenNew and (isFlat or (isShort and canReverse))
+shortSignal = crossDown and allowShort and canOpenNew and (isFlat or (isLong  and canReverse))
+
+
+// =====================================================================================
+//  5. WEBHOOK MESSAGE BUILDERS  (PineConnector format)
+// =====================================================================================
+//  PineConnector command anatomy:
+//      <LicenseID>,<command>,<SYMBOL>,<param>=<value>,<param>=<value>...
+//  Commands used here: buy | sell | closelong | closeshort | closeall
+//  sl= / tp= are sent as PRICE DISTANCE (points), which is what a futures/CFD
+//  bridge expects. Points = ticks * tick size, computed for you below.
+// -------------------------------------------------------------------------------------
+
+hookSymbol = symbolOverride == "" ? syminfo.ticker : symbolOverride
+hookSize   = riskLabel == "" ? str.tostring(contracts) : riskLabel
+
+// Format distances with enough precision for any instrument (ES 0.25 -> "10", CL 0.01 -> "0.4").
+f(x) => str.tostring(x, format.mintick)
+
+slPart = useStop   ? ",sl=" + f(stopOffset) : ""
+tpPart = useTarget ? ",tp=" + f(tpOffset)   : ""
+
+msgLong  = bridgeID + ",buy,"  + hookSymbol + ",risk=" + hookSize + slPart + tpPart + ",comment=" + tradeComment + "-L"
+msgShort = bridgeID + ",sell," + hookSymbol + ",risk=" + hookSize + slPart + tpPart + ",comment=" + tradeComment + "-S"
+
+msgCloseLong  = bridgeID + ",closelong,"  + hookSymbol + ",comment=" + tradeComment + "-XL"
+msgCloseShort = bridgeID + ",closeshort," + hookSymbol + ",comment=" + tradeComment + "-XS"
+msgFlatten    = bridgeID + ",closeall,"   + hookSymbol + ",comment=" + tradeComment + "-FLAT"
+
+// ---- ALTERNATE FORMAT: JSON bridges (TradersPost, PickMyTrade, Tradovate relays) ----
+// Uncomment and swap these in if your bridge speaks JSON instead of PineConnector CSV.
+// Paste your API key / account id where marked.
+//
+// msgLong = '{"ticker":"' + hookSymbol + '","action":"buy","quantity":' + hookSize +
+//           ',"stopLoss":{"type":"stop","points":' + f(stopOffset) + '}' +
+//           ',"takeProfit":{"type":"limit","points":' + f(tpOffset) + '}' +
+//           ',"apiKey":"PASTE_YOUR_API_KEY_HERE"}'
+//
+// msgFlatten = '{"ticker":"' + hookSymbol + '","action":"exit","apiKey":"PASTE_YOUR_API_KEY_HERE"}'
+
+
+// =====================================================================================
+//  6. EXECUTION
+// =====================================================================================
+
+// --- 6a. Hard flatten: daily breaker tripped, or the session window just closed. ---
+mustFlatten = (not isFlat) and (windowJustClosed or ((lossBreached or goalBreached) and not isFlat))
+if mustFlatten
+    strategy.close_all(comment = "FLATTEN", alert_message = msgFlatten)
+
+// --- 6b. Reversals: explicitly close the opposite side FIRST. ---
+// Why explicit? strategy.entry() would auto-reverse with a single double-size order,
+// which most bridges choke on. Two discrete fills = two clean webhook messages.
+if shortSignal and isLong
+    strategy.close("LONG", comment = "REV->SHORT", alert_message = msgCloseLong)
+if longSignal and isShort
+    strategy.close("SHORT", comment = "REV->LONG", alert_message = msgCloseShort)
+
+// --- 6c. Entries ---
+if longSignal and not mustFlatten
+    strategy.entry("LONG", strategy.long, qty = contracts, comment = "LONG", alert_message = msgLong)
+    tradesToday += 1
+
+if shortSignal and not mustFlatten
+    strategy.entry("SHORT", strategy.short, qty = contracts, comment = "SHORT", alert_message = msgShort)
+    tradesToday += 1
+
+// --- 6d. Brackets: attached to the entry ID so they arm the INSTANT the fill lands. ---
+// Two things make this bulletproof:
+//   (a) strategy.exit() is called on EVERY bar, including the signal bar itself. An exit
+//       order pointed at an entry that hasn't filled yet just sits pending — the moment
+//       the entry fills, the bracket is already live. No naked one-bar gap. Ever.
+//   (b) loss= / profit= are expressed in TICKS, so they don't need the fill price to be
+//       known in advance. Pine measures them from the actual average entry price.
+// The breakeven ratchet switches to an absolute stop= price once it's triggered.
+
+avgPrice = strategy.position_avg_price
+
+// Display-only levels (what the broker bracket resolves to).
+longStopPx  = avgPrice - stopOffset
+longTpPx    = avgPrice + tpOffset
+shortStopPx = avgPrice + stopOffset
+shortTpPx   = avgPrice - tpOffset
+
+beLongOn  = useBreakeven and isLong  and high >= avgPrice + beTrigPrice
+beShortOn = useBreakeven and isShort and low  <= avgPrice - beTrigPrice
+
+if beLongOn
+    longStopPx := math.max(longStopPx, avgPrice + beOffPrice)
+if beShortOn
+    shortStopPx := math.min(shortStopPx, avgPrice - beOffPrice)
+
+if useStop or useTarget
+    strategy.exit("X-LONG", from_entry = "LONG",
+         stop   = beLongOn ? avgPrice + beOffPrice : na,       // absolute price once BE is armed
+         loss   = (not beLongOn) and useStop ? stopTicks : na,  // otherwise a fixed tick stop
+         profit = useTarget ? targetTicks : na,
+         comment_loss   = "SL",
+         comment_profit = "TP",
+         alert_loss     = msgCloseLong,
+         alert_profit   = msgCloseLong)
+
+    strategy.exit("X-SHORT", from_entry = "SHORT",
+         stop   = beShortOn ? avgPrice - beOffPrice : na,
+         loss   = (not beShortOn) and useStop ? stopTicks : na,
+         profit = useTarget ? targetTicks : na,
+         comment_loss   = "SL",
+         comment_profit = "TP",
+         alert_loss     = msgCloseShort,
+         alert_profit   = msgCloseShort)
+
+
+// =====================================================================================
+//  7. VISUALS
+// =====================================================================================
+
+pFast = plot(showEmas ? emaFast : na, "EMA Fast", color = color.new(color.aqua,   0), linewidth = 2)
+pSlow = plot(showEmas ? emaSlow : na, "EMA Slow", color = color.new(color.orange, 0), linewidth = 2)
+fill(pFast, pSlow, color = showEmas ? (emaFast > emaSlow ? color.new(color.teal, 88) : color.new(color.red, 88)) : na, title = "Trend Fill")
+
+bgcolor(showSessBg and sessionOk ? color.new(color.blue, 94) : na, title = "Session Shade")
+bgcolor(dayLockedOut ? color.new(color.red, 85) : na, title = "Daily Lockout")
+
+plot(showLevels and not isFlat ? (isLong ? longStopPx : shortStopPx) : na, "Stop Loss",
+     color = color.new(color.red, 0), style = plot.style_linebr, linewidth = 1)
+plot(showLevels and not isFlat and useTarget ? (isLong ? longTpPx : shortTpPx) : na, "Take Profit",
+     color = color.new(color.lime, 0), style = plot.style_linebr, linewidth = 1)
+
+plotshape(longSignal,  "Long Entry",  shape.triangleup,   location.belowbar, color.new(color.lime, 0), size = size.small)
+plotshape(shortSignal, "Short Entry", shape.triangledown, location.abovebar, color.new(color.red,  0), size = size.small)
+
+// ---- Risk dashboard ----
+dollarRisk   = stopTicks   * tickValue * contracts
+dollarReward = targetTicks * tickValue * contracts
+riskPct      = accountSize > 0 ? dollarRisk / accountSize * 100 : 0
+rr           = dollarRisk > 0 ? dollarReward / dollarRisk : 0
+
+if showTable and barstate.islast
+    var table dash = table.new(position.top_right, 2, 10, border_width = 1,
+         frame_color = color.new(color.gray, 50), frame_width = 1)
+    cellBg = color.new(color.black, 20)
+    tcol   = color.white
+    table.cell(dash, 0, 0, "TREND RIDER 9/21", bgcolor = color.new(color.blue, 30), text_color = tcol, text_size = size.small)
+    table.cell(dash, 1, 0, syminfo.ticker,     bgcolor = color.new(color.blue, 30), text_color = tcol, text_size = size.small)
+    table.cell(dash, 0, 1, "Position",         bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 1, 1, isLong ? "LONG " + str.tostring(contracts) : isShort ? "SHORT " + str.tostring(contracts) : "FLAT",
+         bgcolor = cellBg, text_color = isLong ? color.lime : isShort ? color.red : color.silver, text_size = size.tiny)
+    table.cell(dash, 0, 2, "Risk / Trade",     bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 1, 2, "$" + str.tostring(dollarRisk, "#.##") + "  (" + str.tostring(riskPct, "#.##") + "%)",
+         bgcolor = cellBg, text_color = riskPct > 1 ? color.orange : color.lime, text_size = size.tiny)
+    table.cell(dash, 0, 3, "Reward / Trade",   bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 1, 3, "$" + str.tostring(dollarReward, "#.##"), bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 0, 4, "R : R",            bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 1, 4, "1 : " + str.tostring(rr, "#.##"), bgcolor = cellBg, text_color = rr >= 1 ? color.lime : color.orange, text_size = size.tiny)
+    table.cell(dash, 0, 5, "Day P&L",          bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 1, 5, "$" + str.tostring(dayPnl, "#.##"), bgcolor = cellBg, text_color = dayPnl >= 0 ? color.lime : color.red, text_size = size.tiny)
+    table.cell(dash, 0, 6, "Trades Today",     bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 1, 6, str.tostring(tradesToday) + " / " + str.tostring(maxTradesDay), bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 0, 7, "Session",          bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 1, 7, sessionOk ? "OPEN" : "CLOSED", bgcolor = cellBg, text_color = sessionOk ? color.lime : color.silver, text_size = size.tiny)
+    table.cell(dash, 0, 8, "Status",           bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 1, 8, dayLockedOut ? "LOCKED OUT" : "ARMED", bgcolor = cellBg, text_color = dayLockedOut ? color.red : color.lime, text_size = size.tiny)
+    table.cell(dash, 0, 9, "Bridge",           bgcolor = cellBg, text_color = tcol, text_size = size.tiny)
+    table.cell(dash, 1, 9, bridgeID == "YOUR_LICENSE_ID_HERE" ? "NOT SET" : "CONFIGURED",
+         bgcolor = cellBg, text_color = bridgeID == "YOUR_LICENSE_ID_HERE" ? color.orange : color.lime, text_size = size.tiny)
+
+
+// =====================================================================================
+//  BRIDGE NOTES — where your credentials go, and the honest truth about each option
+// -------------------------------------------------------------------------------------
+//  ► PineConnector  (what the default message format above targets)
+//      Webhook URL : https://pineconnector.net/webhook   (verify current URL in their docs)
+//      Credential  : your numeric License ID -> paste into the "Bridge License ID" input.
+//      Heads up    : PineConnector's native EA is MetaTrader 4/5. If your futures broker
+//                    is MT5-based (some prop firms and offshore brokers are), this is a
+//                    drop-in. If you're on Tradovate / Rithmic / NinjaTrader / IBKR, use
+//                    one of the bridges below — the CSV format won't help you there.
+//                    I'd rather tell you that now than after a missed fill.
+//
+//  ► TradersPost / PickMyTrade / TradeStation relays  (true futures routing)
+//      Webhook URL : the account-specific URL from your bridge dashboard.
+//      Credential  : an API key or a URL-embedded token. Uncomment the JSON block in
+//                    section 5 and paste your key where it says PASTE_YOUR_API_KEY_HERE.
+//      Note        : most of these prefer the SL/TP sent as points or absolute prices —
+//                    swap f(stopOffset) for f(longStopPx) if yours wants absolute.
+//
+//  ► ALERT SETUP (same for every bridge)
+//      Right-click chart -> Add Alert -> Condition = "Trend Rider 9/21 — Futures Auto Bot"
+//      -> Trigger: "Order fills only"
+//      -> Message: {{strategy.order.alert_message}}
+//      -> Notifications tab: tick "Webhook URL" and paste the endpoint.
+//      One alert covers entries, reversals, stops, targets and the EOD flatten.
+//
+//  ► SANITY CHECKS BEFORE REAL MONEY
+//      1. Run it on a SIM/paper account for at least 2 weeks. No exceptions.
+//      2. Confirm the bridge's contract symbol matches the front-month you actually trade.
+//      3. Your broker-side bracket (SL/TP) is the source of truth. TradingView is the
+//         brain; the broker is the seatbelt. If the webhook dies mid-trade, the
+//         broker-side stop is the only thing standing between you and a bad day.
+//      4. Re-verify tick value + tick size when you switch instruments. ES != MES != MBT.
+// =====================================================================================
