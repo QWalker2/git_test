@@ -1,0 +1,762 @@
+// =====================================================================================
+//  APEX TREND — Lucid-Compliant Futures Trend System
+//  Pine Script v5  |  ES / MES / NQ / MNQ / MBT / MET / CL
+// -------------------------------------------------------------------------------------
+//  WHY THIS EXISTS
+//  A raw 9/21 EMA crossover is a signal, not a strategy. On its own it gets shredded in
+//  chop: you take 12 fake crosses to catch 1 real trend, and the 12 pay for the 1.
+//
+//  This version keeps the 9/21 cross as the TRIGGER but wraps it in the four things
+//  that actually separate a funded trader from a blown eval:
+//
+//    1. REGIME GATE     — only trade when the tape is genuinely trending.
+//                         (HTF bias + Efficiency Ratio + ADX + volatility floor)
+//    2. BREAKOUT ENTRY  — the cross only ARMS a resting stop order above/below the
+//                         signal bar. Price has to come get you. Kills fake crosses
+//                         and gets a better fill than chasing the close.
+//    3. SCALE-OUT       — bank 50% at 1.5R, stop to breakeven, trail the runner.
+//                         This is THE mechanic that protects a trailing drawdown.
+//    4. ACCOUNT MODEL   — a live trailing-drawdown tracker, consistency-rule tracker,
+//                         and hard lockouts. The bot stops itself before the firm does.
+//
+//  >>> HONEST EXPECTATIONS <<<
+//  Trend following wins ~40-50% of the time and makes its money on a handful of
+//  runners. You WILL have losing weeks. The scale-out raises the win rate and smooths
+//  equity specifically so a trailing DD doesn't clip you during a normal losing streak.
+//  Backtest it, forward-test it on SIM, and tune the regime thresholds to YOUR
+//  instrument and timeframe before a single real dollar goes near it.
+//
+//  >>> QUICK START <<<
+//    1. Paste your bridge License ID into "⑧ Webhook" -> "Bridge License ID".
+//    2. Set your contract's $/tick in "④ Position Sizing".
+//    3. Set your firm's numbers in "⑦ Prop Firm Account Model".
+//    4. Alert: Trigger = "Order fills only", Message = {{strategy.order.alert_message}}
+//  Full bridge + credential notes are at the BOTTOM of this file.
+// =====================================================================================
+
+//@version=5
+strategy(
+     title                 = "Apex Trend — Lucid-Compliant Futures System",
+     shorttitle            = "APEX TREND",
+     overlay               = true,
+     pyramiding            = 0,
+     initial_capital       = 50000,
+     currency              = currency.USD,
+     default_qty_type      = strategy.fixed,
+     default_qty_value     = 1,
+     commission_type       = strategy.commission.cash_per_contract,
+     commission_value      = 2.50,
+     slippage              = 1,
+     calc_on_every_tick    = false,
+     close_entries_rule    = "ANY",
+     margin_long           = 0,
+     margin_short          = 0)
+
+
+// =====================================================================================
+//  1. INPUTS
+// =====================================================================================
+
+// ---------- ① Signal engine ----------
+var string G_SIG = "① Signal Engine (9/21 Cross)"
+fastLen   = input.int(9,  "Fast EMA",  minval = 1, group = G_SIG, inline = "ema")
+slowLen   = input.int(21, "Slow EMA",  minval = 2, group = G_SIG, inline = "ema")
+srcPrice  = input.source(close, "Source", group = G_SIG)
+allowLong  = input.bool(true, "Longs",  group = G_SIG, inline = "dir")
+allowShort = input.bool(true, "Shorts", group = G_SIG, inline = "dir")
+
+// ---------- ② Regime gate ----------
+// This is the single highest-value block in the whole script. Every filter here exists
+// to answer one question: "is this market actually trending, or am I about to donate?"
+var string G_REG = "② Regime Gate (the money filter)"
+useHtfBias   = input.bool(true, "Higher-Timeframe Trend Bias", group = G_REG,
+     tooltip = "Only take longs when the HTF is bullish and shorts when it's bearish. Trading against the higher timeframe is the #1 way crossover systems die.")
+htfTf        = input.timeframe("60", "HTF Resolution", group = G_REG,
+     tooltip = "Must be HIGHER than your chart timeframe. 5m chart -> 60. 1m chart -> 15.")
+htfEmaLen    = input.int(50, "HTF EMA Length", minval = 2, group = G_REG)
+useHtfSlope  = input.bool(true, "Require HTF EMA to be sloping in-trend", group = G_REG,
+     tooltip = "Price above a FLAT HTF EMA is a range, not a trend. This catches that.")
+
+useBaseline  = input.bool(true, "Chart-TF Baseline Filter", group = G_REG, inline = "bl")
+baselineLen  = input.int(200, "EMA", minval = 10, group = G_REG, inline = "bl",
+     tooltip = "Classic 200 EMA structural filter on the chart timeframe. No repaint risk, no security() weirdness.")
+
+useEr        = input.bool(true, "Efficiency Ratio Filter", group = G_REG, inline = "er")
+erLen        = input.int(20, "Len", minval = 2, group = G_REG, inline = "er")
+erMin        = input.float(0.30, "Min", minval = 0.01, maxval = 1.0, step = 0.01, group = G_REG, inline = "er",
+     tooltip = "Kaufman Efficiency Ratio = net move / total path travelled. 1.0 = a perfect straight line, 0.0 = pure chop. Below ~0.30 you're paying commissions to get whipsawed. Raise it to trade less and better.")
+
+useAdx       = input.bool(true, "ADX Filter", group = G_REG, inline = "adx")
+adxLen       = input.int(14, "Len", minval = 2, group = G_REG, inline = "adx")
+adxMin       = input.float(20, "Min", minval = 1, step = 1, group = G_REG, inline = "adx",
+     tooltip = "Below 20 is officially 'no trend'. Belt-and-suspenders alongside the Efficiency Ratio.")
+
+useVolFloor  = input.bool(true, "Volatility Floor (ATR vs its own average)", group = G_REG, inline = "vf")
+volFloorMult = input.float(0.75, "×", minval = 0.1, step = 0.05, group = G_REG, inline = "vf",
+     tooltip = "Blocks entries when current ATR is below this multiple of its 50-period average. Dead tape = dead trades = commission bleed.")
+
+// ---------- ③ Entry trigger ----------
+var string G_TRG = "③ Entry Trigger (breakout confirmation)"
+useTriggerBar = input.bool(true, "Require Breakout of Signal Bar", group = G_TRG,
+     tooltip = "ON (recommended): the cross ARMS a resting stop order beyond the signal bar's extreme. Price must come take it. OFF: enter market at the cross like a caveman.")
+trigBufTicks  = input.int(2, "Breakout Buffer (ticks)", minval = 0, group = G_TRG,
+     tooltip = "Ticks beyond the signal bar's high/low. Small buffer avoids getting triggered by a 1-tick stop-run.")
+armExpiryBars = input.int(5, "Signal Expires After (bars)", minval = 1, group = G_TRG,
+     tooltip = "If price never confirms within this many bars, cancel the order. A cross that doesn't follow through isn't a trend.")
+
+// ---------- ④ Position sizing ----------
+var string G_SIZE = "④ Position Sizing (risk-based)"
+accountSize  = input.float(50000, "Account Size ($)", minval = 100, step = 1000, group = G_SIZE)
+riskPct      = input.float(0.75, "Risk per Trade (% of account)", minval = 0.01, maxval = 5, step = 0.05, group = G_SIZE,
+     tooltip = "0.50-1.00% is the funded-trader range. Above 2% you are gambling with someone else's money and they will notice.")
+tickValue    = input.float(12.50, "Dollar Value per Tick ($)", minval = 0.0001, step = 0.01, group = G_SIZE,
+     tooltip = "ES 12.50 | MES 1.25 | NQ 5.00 | MNQ 0.50 | MBT 0.50 | MET 0.10 | CL 10.00 | MCL 1.00")
+maxContracts = input.int(3, "Max Contracts", minval = 1, group = G_SIZE)
+blockOverRisk = input.bool(true, "Block Trade if 1 Contract Exceeds Risk Cap", group = G_SIZE,
+     tooltip = "ON: if even a single contract risks more than your % cap, the bot refuses the trade. On a $50k account trading full-size ES this WILL fire — that's the point. Use micros (MES/MNQ) for proper granularity.")
+
+// ---------- ⑤ Risk & exits ----------
+var string G_RISK = "⑤ Stops, Targets & Trailing"
+atrLen       = input.int(14, "ATR Length", minval = 2, group = G_RISK)
+atrStopMult  = input.float(1.8, "Stop = ATR ×", minval = 0.2, step = 0.1, group = G_RISK,
+     tooltip = "Volatility-adaptive stop. Beats a fixed tick stop because it widens in fast tape and tightens in slow tape — which is exactly when you need each.")
+minStopTicks = input.int(8,   "Min Stop (ticks)", minval = 1, group = G_RISK, inline = "cap")
+maxStopTicks = input.int(120, "Max Stop (ticks)", minval = 2, group = G_RISK, inline = "cap",
+     tooltip = "Hard floor/ceiling on the ATR stop. The ceiling is what keeps one volatile session from handing you a catastrophic single loss.")
+
+useScaleOut  = input.bool(true, "Scale Out at Target 1", group = G_RISK, inline = "so")
+tp1R         = input.float(1.5, "R", minval = 0.2, step = 0.1, group = G_RISK, inline = "so")
+scaleOutPct  = input.int(50, "%", minval = 1, maxval = 99, group = G_RISK, inline = "so",
+     tooltip = "Bank this % of the position at this R-multiple. THIS is the mechanic that protects a trailing drawdown — it converts paper profit into locked profit before the market can take it back.")
+
+useBeAfterTp1 = input.bool(true, "Move Stop to Breakeven After Target 1", group = G_RISK)
+beOffsetTicks = input.int(2, "Breakeven Offset (ticks)", minval = 0, group = G_RISK,
+     tooltip = "Park the BE stop this far past entry so commission doesn't turn a scratch into a loss.")
+
+useTrail      = input.bool(true, "Trail the Runner (Chandelier)", group = G_RISK, inline = "tr")
+trailMult     = input.float(2.5, "ATR ×", minval = 0.3, step = 0.1, group = G_RISK, inline = "tr",
+     tooltip = "Runner is trailed from the highest high (longs) / lowest low (shorts) since entry. Wide enough to let a real trend breathe.")
+trailFromStart = input.bool(false, "Trail From Entry (not just after Target 1)", group = G_RISK,
+     tooltip = "OFF is usually better — let the trade develop before you start squeezing it.")
+
+useEmaExit    = input.bool(true, "Exit on Opposite EMA Cross", group = G_RISK,
+     tooltip = "The trend that got you in is gone. Take the money. Subject to the min-hold guardrail in ⑥.")
+
+useTimeStop   = input.bool(true, "Time Stop", group = G_RISK, inline = "ts")
+timeStopBars  = input.int(12, "bars", minval = 1, group = G_RISK, inline = "ts")
+timeStopMinR  = input.float(0.5, "if under R", minval = 0.0, step = 0.1, group = G_RISK, inline = "ts",
+     tooltip = "A trade that hasn't gone anywhere after N bars is dead money holding your risk hostage. Cut it and free the capital.")
+
+// ---------- ⑥ Session & compliance ----------
+var string G_TIME = "⑥ Session, Timing & Anti-Scalp"
+useSession   = input.bool(true, "Restrict to Entry Window", group = G_TIME)
+tradeSess    = input.session("0945-1545", "Entry Window", group = G_TIME,
+     tooltip = "09:45-15:45 default. Skips the opening auction lottery and the closing imbalance.")
+tzInput      = input.string("America/New_York", "Timezone", group = G_TIME,
+     options = ["America/New_York", "America/Chicago", "America/Los_Angeles", "UTC", "Europe/London", "Asia/Tokyo"])
+flattenEOD   = input.bool(true, "Auto-Flatten When Window Closes", group = G_TIME)
+tradeDays    = input.string("Mon-Fri", "Trading Days", options = ["Mon-Fri", "All Days"], group = G_TIME)
+
+blockSess1   = input.session("1200-1330", "Blackout Window 1", group = G_TIME,
+     tooltip = "Default = the lunch chop graveyard. Volume dies, spreads widen, trends fake. Set to 0000-0000 to disable.")
+blockSess2   = input.session("0000-0000", "Blackout Window 2", group = G_TIME,
+     tooltip = "Use for scheduled news (CPI 0830, FOMC 1400). Set to 0000-0000 to disable.")
+
+minHoldBars  = input.int(3, "Minimum Hold (bars) before discretionary exit", minval = 0, group = G_TIME,
+     tooltip = "Blocks the EMA-cross exit and the time stop until the position has aged this many bars. Your HARD STOP and TARGET are never delayed — safety always fires instantly. This is the anti-micro-scalping guardrail.")
+cooldownBars = input.int(2, "Cooldown After Exit (bars)", minval = 0, group = G_TIME)
+
+// ---------- ⑦ Prop firm account model ----------
+// Punch your firm's actual numbers in here. These are the rules that end evaluations.
+var string G_PROP = "⑦ Prop Firm Account Model (Lucid etc.)"
+useTrailDd     = input.bool(true, "Trailing Max Drawdown", group = G_PROP, inline = "td")
+trailDdAmount  = input.float(2000, "$", minval = 1, step = 100, group = G_PROP, inline = "td",
+     tooltip = "Your account's trailing max drawdown. THIS is what ends most evaluations — not the profit target.")
+ddMode         = input.string("Intraday (peak equity)", "Drawdown Basis", group = G_PROP,
+     options = ["Intraday (peak equity)", "End-of-Day (closed balance)"],
+     tooltip = "Intraday trails your highest UNREALIZED equity — brutal, and what most firms use. EOD trails closed balance only. Match your firm's contract exactly.")
+ddLocksAtStart = input.bool(true, "DD Line Freezes at Starting Balance", group = G_PROP,
+     tooltip = "Most firms stop trailing once the line reaches your starting balance. If yours trails forever, turn this OFF.")
+ddSafetyBuffer = input.float(400, "Safety Buffer ($)", minval = 0, step = 50, group = G_PROP,
+     tooltip = "Hard lockout when equity gets THIS close to the drawdown line. Never let the firm be the one to close your account — close it yourself, one day earlier, with room to come back.")
+
+useDailyLoss   = input.bool(true, "Daily Loss Limit ($)", group = G_PROP, inline = "dl")
+dailyLossLimit = input.float(900, "", minval = 1, step = 50, group = G_PROP, inline = "dl",
+     tooltip = "Set this to ~45% of your trailing DD. Two max-loss days should never be able to end you.")
+
+useDailyGoal   = input.bool(true, "Daily Profit Lockout ($)", group = G_PROP, inline = "dg")
+dailyGoal      = input.float(1200, "", minval = 1, step = 50, group = G_PROP, inline = "dg",
+     tooltip = "Green is green. Stop. This also feeds the consistency rule below — most firms reject payouts when one day is too large a share of total profit.")
+
+maxTradesDay   = input.int(5, "Max Trades per Day", minval = 1, group = G_PROP)
+maxConsecLoss  = input.int(3, "Lockout After N Consecutive Losses", minval = 1, group = G_PROP,
+     tooltip = "Consecutive losses mean the regime changed and your filters haven't caught up yet. Walk away.")
+consistencyPct = input.float(30, "Consistency Target (best day as % of total)", minval = 1, maxval = 100, step = 1, group = G_PROP,
+     tooltip = "Dashboard tracker only — most firms want your single best day UNDER ~30-40% of total profit. If this reads red, you need more green days, not bigger ones.")
+
+// ---------- ⑧ Webhook / bridge ----------
+var string G_HOOK = "⑧ Webhook / Bridge Automation"
+// ┌───────────────────────────────────────────────────────────────────────────────────┐
+// │  *** PASTE YOUR BRIDGE CREDENTIALS IN THE INPUT BOX BELOW — NOT IN THE CODE ***    │
+// │  PineConnector : your numeric License ID, e.g. 6001234567                          │
+// │  TradersPost / PickMyTrade : see BRIDGE NOTES at the bottom of this file           │
+// │  Keeping it in an input means it never ends up in a screenshot or a git commit.    │
+// └───────────────────────────────────────────────────────────────────────────────────┘
+bridgeID       = input.string("YOUR_LICENSE_ID_HERE", "Bridge License ID", group = G_HOOK)
+symbolOverride = input.string("", "Broker Symbol Override", group = G_HOOK,
+     tooltip = "Blank = chart ticker. Set when your broker's symbol differs (chart 'ES1!' but broker wants 'ESZ2025').")
+tradeComment   = input.string("APEX", "Order Comment / Magic Tag", group = G_HOOK)
+
+// ---------- ⑨ Display ----------
+var string G_UI = "⑨ Display"
+showEmas    = input.bool(true,  "Plot EMAs",            group = G_UI)
+showBaseline= input.bool(true,  "Plot Baseline EMA",    group = G_UI)
+showLevels  = input.bool(true,  "Plot Live Stop/Target",group = G_UI)
+showSessBg  = input.bool(true,  "Shade Session",        group = G_UI)
+showTable   = input.bool(true,  "Show Dashboard",       group = G_UI)
+
+
+// =====================================================================================
+//  2. CORE CALCULATIONS
+// =====================================================================================
+
+tick     = syminfo.mintick
+emaFast  = ta.ema(srcPrice, fastLen)
+emaSlow  = ta.ema(srcPrice, slowLen)
+baseline = ta.ema(close, baselineLen)
+atr      = ta.atr(atrLen)
+atrAvg   = ta.sma(atr, 50)
+
+crossUp   = ta.crossover(emaFast,  emaSlow)
+crossDown = ta.crossunder(emaFast, emaSlow)
+
+// --- Kaufman Efficiency Ratio: net directional move divided by total distance walked.
+// 1.0 = a clean straight line. 0.0 = pure noise. The most honest "is this trending?"
+// number I know of, and it costs two lines.
+erDen = math.sum(math.abs(ta.change(close)), erLen)
+er    = erDen == 0 ? 0.0 : math.abs(close - close[erLen]) / erDen
+
+// --- ADX (directional strength)
+[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+
+// --- Higher-timeframe bias. The [1] offset requests the last CLOSED HTF bar, which is
+// what makes this non-repainting. It lags by one HTF bar — that's the price of honesty.
+htfEma     = request.security(syminfo.tickerid, htfTf, ta.ema(close, htfEmaLen)[1], lookahead = barmerge.lookahead_off)
+htfEmaPrev = request.security(syminfo.tickerid, htfTf, ta.ema(close, htfEmaLen)[2], lookahead = barmerge.lookahead_off)
+htfRising  = htfEma > htfEmaPrev
+htfFalling = htfEma < htfEmaPrev
+
+
+// =====================================================================================
+//  3. REGIME GATE
+// =====================================================================================
+
+erOk    = not useEr       or er >= erMin
+adxOk   = not useAdx      or adxVal >= adxMin
+volOk   = not useVolFloor or (not na(atrAvg) and atr >= atrAvg * volFloorMult)
+
+htfBullOk = not useHtfBias  or (close > htfEma and (not useHtfSlope or htfRising))
+htfBearOk = not useHtfBias  or (close < htfEma and (not useHtfSlope or htfFalling))
+baseBullOk = not useBaseline or close > baseline
+baseBearOk = not useBaseline or close < baseline
+
+// Shared, direction-agnostic conditions. If these fail, nobody trades.
+regimeOk = erOk and adxOk and volOk
+
+longRegimeOk  = regimeOk and htfBullOk and baseBullOk and allowLong
+shortRegimeOk = regimeOk and htfBearOk and baseBearOk and allowShort
+
+
+// =====================================================================================
+//  4. SESSION & TIME
+// =====================================================================================
+
+inWindow   = useSession ? not na(time(timeframe.period, tradeSess, tzInput)) : true
+dayOk      = tradeDays == "All Days" ? true : (dayofweek != dayofweek.saturday and dayofweek != dayofweek.sunday)
+inBlock1   = not na(time(timeframe.period, blockSess1, tzInput))
+inBlock2   = not na(time(timeframe.period, blockSess2, tzInput))
+blackedOut = inBlock1 or inBlock2
+
+inCoreHours      = inWindow and dayOk
+sessionOk        = inCoreHours and not blackedOut
+windowJustClosed = flattenEOD and not inCoreHours and inCoreHours[1]
+
+
+// =====================================================================================
+//  5. PROP FIRM ACCOUNT MODEL
+// =====================================================================================
+
+// Live equity (includes open P&L) vs closed balance.
+equityNow  = strategy.equity
+closedBal  = strategy.initial_capital + strategy.netprofit
+
+newDay = ta.change(time("D")) != 0
+
+var float dayStartEquity = na
+var float hwm            = na       // high-water mark that the trailing DD hangs off
+var int   tradesToday    = 0
+var int   consecLosses   = 0
+var bool  dayLockedOut   = false
+var bool  accountLocked  = false    // hard lock: drawdown breach. Requires a fresh day.
+var float bestDayProfit  = 0.0
+var int   closedTrades   = 0
+
+// --- High-water mark, per the firm's chosen basis.
+ddBasis = ddMode == "Intraday (peak equity)" ? equityNow : closedBal
+hwm := na(hwm) ? ddBasis : math.max(hwm, ddBasis)
+
+// --- The drawdown line. Most firms stop trailing once it reaches your start balance.
+rawDdLine = hwm - trailDdAmount
+ddLine    = ddLocksAtStart ? math.min(rawDdLine, strategy.initial_capital) : rawDdLine
+ddCushion = equityNow - ddLine          // how much room you actually have left
+ddBreach  = useTrailDd and ddCushion <= ddSafetyBuffer
+
+// --- Daily bookkeeping. Resets every session day.
+if newDay or na(dayStartEquity)
+    // Roll yesterday's result into the consistency tracker before wiping the slate.
+    if not na(dayStartEquity)
+        bestDayProfit := math.max(bestDayProfit, equityNow - dayStartEquity)
+    dayStartEquity := equityNow
+    tradesToday    := 0
+    consecLosses   := 0
+    dayLockedOut   := false
+    accountLocked  := false
+
+dayPnl = equityNow - dayStartEquity
+
+// --- Count closed trades and track losing streaks.
+if strategy.closedtrades > closedTrades
+    if strategy.closedtrades_profit(strategy.closedtrades - 1) < 0
+        consecLosses += 1
+    else
+        consecLosses := 0
+    closedTrades := strategy.closedtrades
+
+// --- Trip the breakers.
+lossBreached   = useDailyLoss and dayPnl <= -dailyLossLimit
+goalBreached   = useDailyGoal and dayPnl >=  dailyGoal
+streakBreached = consecLosses >= maxConsecLoss
+
+if lossBreached or goalBreached or streakBreached
+    dayLockedOut := true
+if ddBreach
+    accountLocked := true
+    dayLockedOut  := true
+
+// --- Consistency ratio: best single day as a share of total profit.
+totalProfit    = strategy.netprofit
+liveBestDay    = math.max(bestDayProfit, dayPnl)
+consistencyNow = totalProfit > 0 ? liveBestDay / totalProfit * 100 : 0.0
+
+
+// =====================================================================================
+//  6. POSITION STATE
+// =====================================================================================
+
+posSign = math.sign(strategy.position_size)
+isFlat  = strategy.position_size == 0
+isLong  = strategy.position_size > 0
+isShort = strategy.position_size < 0
+
+var int entryBar = na
+var int exitBar  = na
+if ta.change(posSign) != 0 and posSign != 0
+    entryBar := bar_index
+if posSign == 0 and posSign[1] != 0
+    exitBar := bar_index
+
+barsHeld     = na(entryBar) ? 999 : bar_index - entryBar
+barsSinceOut = na(exitBar)  ? 999 : bar_index - exitBar
+
+// Max favourable excursion since entry — drives both the trail and the time stop.
+var float mfeHigh = na
+var float mfeLow  = na
+if ta.change(posSign) != 0
+    mfeHigh := na
+    mfeLow  := na
+if isLong
+    mfeHigh := na(mfeHigh) ? high : math.max(mfeHigh, high)
+if isShort
+    mfeLow  := na(mfeLow)  ? low  : math.min(mfeLow,  low)
+
+
+// =====================================================================================
+//  7. RISK SIZING  (calculated at ARM time, then frozen for the life of the trade)
+// =====================================================================================
+
+// ATR-derived stop, clamped by your hard floor/ceiling.
+rawStopTicks  = math.round(atr * atrStopMult / tick)
+calcStopTicks = math.max(minStopTicks, math.min(maxStopTicks, rawStopTicks))
+
+// Contracts = risk budget / risk per contract, floored, capped.
+riskBudget     = accountSize * riskPct / 100.0
+riskPerCont    = calcStopTicks * tickValue
+rawQty         = riskPerCont > 0 ? math.floor(riskBudget / riskPerCont) : 0
+calcQty        = int(math.max(1, math.min(maxContracts, rawQty)))
+oneContractTooBig = riskPerCont > riskBudget
+sizingOk       = not (blockOverRisk and oneContractTooBig)
+
+// Frozen-at-arm values so sizing and the bracket can never drift apart mid-trade.
+var float armStopTicks = na
+var int   armQty       = na
+var float posStopTicks = na
+var int   posQty       = na
+
+
+// =====================================================================================
+//  8. SIGNAL ARMING  (cross arms a resting breakout order — price must confirm)
+// =====================================================================================
+
+canTradeNow = sessionOk and not dayLockedOut and not accountLocked and sizingOk and
+     tradesToday < maxTradesDay and barsSinceOut >= cooldownBars
+
+var int   armedDir  = 0      // 1 = long armed, -1 = short armed, 0 = idle
+var float armLevel  = na
+var int   armBar    = na
+
+trigBuf = trigBufTicks * tick
+
+// --- Arm on a valid cross.
+if crossUp and longRegimeOk and canTradeNow
+    armedDir     := 1
+    armLevel     := useTriggerBar ? high + trigBuf : na
+    armBar       := bar_index
+    armStopTicks := calcStopTicks
+    armQty       := calcQty
+
+if crossDown and shortRegimeOk and canTradeNow
+    armedDir     := -1
+    armLevel     := useTriggerBar ? low - trigBuf : na
+    armBar       := bar_index
+    armStopTicks := calcStopTicks
+    armQty       := calcQty
+
+// --- Disarm: expired, invalidated by a re-cross, or conditions went bad.
+armExpired   = armedDir != 0 and not na(armBar) and (bar_index - armBar) > armExpiryBars
+armInvalid   = (armedDir ==  1 and emaFast < emaSlow) or (armedDir == -1 and emaFast > emaSlow)
+armBlocked   = armedDir != 0 and not canTradeNow
+if armExpired or armInvalid or armBlocked
+    armedDir := 0
+    armLevel := na
+
+// Snapshot the frozen values onto the position the moment it opens.
+if ta.change(posSign) != 0 and posSign != 0
+    posStopTicks := armStopTicks
+    posQty       := armQty
+
+
+// =====================================================================================
+//  9. LIVE BRACKET LEVELS
+// =====================================================================================
+
+avgPrice   = strategy.position_avg_price
+rTicks     = na(posStopTicks) ? na : posStopTicks
+rPrice     = na(rTicks) ? na : rTicks * tick
+beOffset   = beOffsetTicks * tick
+
+initStopLong  = na(rPrice) ? na : avgPrice - rPrice
+initStopShort = na(rPrice) ? na : avgPrice + rPrice
+tp1Long       = na(rPrice) ? na : avgPrice + rPrice * tp1R
+tp1Short      = na(rPrice) ? na : avgPrice - rPrice * tp1R
+
+// Has target 1 traded? Tracked by price touch so it's deterministic on every bar.
+var bool tp1Hit = false
+if ta.change(posSign) != 0
+    tp1Hit := false
+if useScaleOut and isLong  and not na(tp1Long)  and high >= tp1Long
+    tp1Hit := true
+if useScaleOut and isShort and not na(tp1Short) and low  <= tp1Short
+    tp1Hit := true
+
+// Chandelier trail off the extreme reached since entry.
+chandLong  = na(mfeHigh) ? na : mfeHigh - atr * trailMult
+chandShort = na(mfeLow)  ? na : mfeLow  + atr * trailMult
+trailActive = useTrail and (trailFromStart or tp1Hit)
+
+// Assemble the working stop: initial -> breakeven -> trail. It only ever ratchets
+// in your favour, never against you.
+stopLong  = initStopLong
+stopShort = initStopShort
+
+if useBeAfterTp1 and tp1Hit and not na(avgPrice)
+    stopLong  := na(stopLong)  ? na : math.max(stopLong,  avgPrice + beOffset)
+    stopShort := na(stopShort) ? na : math.min(stopShort, avgPrice - beOffset)
+
+if trailActive and not na(chandLong) and isLong
+    stopLong  := na(stopLong)  ? chandLong  : math.max(stopLong,  chandLong)
+if trailActive and not na(chandShort) and isShort
+    stopShort := na(stopShort) ? chandShort : math.min(stopShort, chandShort)
+
+// Open-trade R multiple, for the dashboard and the time stop.
+openR = na(rPrice) or rPrice == 0 or isFlat ? 0.0 :
+     isLong ? (close - avgPrice) / rPrice : (avgPrice - close) / rPrice
+mfeR  = na(rPrice) or rPrice == 0 ? 0.0 :
+     isLong  and not na(mfeHigh) ? (mfeHigh - avgPrice) / rPrice :
+     isShort and not na(mfeLow)  ? (avgPrice - mfeLow)  / rPrice : 0.0
+
+
+// =====================================================================================
+//  10. WEBHOOK MESSAGE BUILDERS  (PineConnector format)
+// =====================================================================================
+//  Anatomy: <LicenseID>,<command>,<SYMBOL>,<key>=<value>,...
+//  Commands: buy | sell | closelong | closeshort | closeall
+//  sl= / tp= are sent as PRICE DISTANCE in points (ticks × tick size).
+// -------------------------------------------------------------------------------------
+
+hookSymbol = symbolOverride == "" ? syminfo.ticker : symbolOverride
+f(x) => str.tostring(x, format.mintick)
+
+hookQty    = str.tostring(na(armQty) ? calcQty : armQty)
+hookSlPts  = f((na(armStopTicks) ? calcStopTicks : armStopTicks) * tick)
+hookTpPts  = f((na(armStopTicks) ? calcStopTicks : armStopTicks) * tick * tp1R)
+
+msgLong  = bridgeID + ",buy,"  + hookSymbol + ",risk=" + hookQty + ",sl=" + hookSlPts + ",tp=" + hookTpPts + ",comment=" + tradeComment + "-L"
+msgShort = bridgeID + ",sell," + hookSymbol + ",risk=" + hookQty + ",sl=" + hookSlPts + ",tp=" + hookTpPts + ",comment=" + tradeComment + "-S"
+
+msgCloseLong  = bridgeID + ",closelong,"  + hookSymbol + ",comment=" + tradeComment + "-XL"
+msgCloseShort = bridgeID + ",closeshort," + hookSymbol + ",comment=" + tradeComment + "-XS"
+msgFlatten    = bridgeID + ",closeall,"   + hookSymbol + ",comment=" + tradeComment + "-FLAT"
+
+// Partial close. PineConnector expresses a partial as a close command with a size.
+// Confirm the exact syntax your bridge version expects before going live.
+partQty       = str.tostring(math.max(1, math.round((na(posQty) ? calcQty : posQty) * scaleOutPct / 100.0)))
+msgPartLong   = bridgeID + ",closelong,"  + hookSymbol + ",risk=" + partQty + ",comment=" + tradeComment + "-TP1L"
+msgPartShort  = bridgeID + ",closeshort," + hookSymbol + ",risk=" + partQty + ",comment=" + tradeComment + "-TP1S"
+
+// ---- ALTERNATE: JSON bridges (TradersPost / PickMyTrade / Tradovate relays) ----
+// Uncomment and paste your API key where marked, then swap these into the calls below.
+//
+// msgLong = '{"ticker":"' + hookSymbol + '","action":"buy","quantity":' + hookQty +
+//           ',"stopLoss":{"type":"stop","points":' + hookSlPts + '}' +
+//           ',"takeProfit":{"type":"limit","points":' + hookTpPts + '}' +
+//           ',"apiKey":"PASTE_YOUR_API_KEY_HERE"}'
+//
+// msgFlatten = '{"ticker":"' + hookSymbol + '","action":"exit","apiKey":"PASTE_YOUR_API_KEY_HERE"}'
+
+
+// =====================================================================================
+//  11. EXECUTION
+// =====================================================================================
+
+// --- 11a. Hard flatten. Non-negotiable, runs before anything else. ---
+mustFlatten = (not isFlat) and (windowJustClosed or ddBreach or lossBreached or goalBreached or streakBreached)
+if mustFlatten
+    strategy.close_all(comment = "FLATTEN", alert_message = msgFlatten)
+
+// --- 11b. Trend-gone exit: opposite EMA cross. Gated by min-hold (anti-scalp). ---
+emaExitLong  = useEmaExit and isLong  and crossDown and barsHeld >= minHoldBars
+emaExitShort = useEmaExit and isShort and crossUp   and barsHeld >= minHoldBars
+
+// --- 11c. Time stop: the trade is going nowhere, free the capital. ---
+timeExit = useTimeStop and not isFlat and barsHeld >= timeStopBars and barsHeld >= minHoldBars and mfeR < timeStopMinR
+
+if not mustFlatten and (emaExitLong or (timeExit and isLong))
+    strategy.close("LONG", comment = emaExitLong ? "EMA-EXIT" : "TIME-STOP", alert_message = msgCloseLong)
+if not mustFlatten and (emaExitShort or (timeExit and isShort))
+    strategy.close("SHORT", comment = emaExitShort ? "EMA-EXIT" : "TIME-STOP", alert_message = msgCloseShort)
+
+// --- 11d. Entries as RESTING STOP ORDERS beyond the signal bar. ---
+// Re-issuing the same ID each bar updates the resting order rather than duplicating it.
+// Price has to come and take it — that's the whole point of the trigger-bar filter.
+if armedDir == 1 and isFlat and not mustFlatten
+    strategy.entry("LONG", strategy.long, qty = armQty,
+         stop = useTriggerBar ? armLevel : na,
+         comment = "LONG", alert_message = msgLong)
+if armedDir != 1 or not isFlat or mustFlatten
+    strategy.cancel("LONG")
+
+if armedDir == -1 and isFlat and not mustFlatten
+    strategy.entry("SHORT", strategy.short, qty = armQty,
+         stop = useTriggerBar ? armLevel : na,
+         comment = "SHORT", alert_message = msgShort)
+if armedDir != -1 or not isFlat or mustFlatten
+    strategy.cancel("SHORT")
+
+// Count an entry once it actually fills — not when it's merely armed.
+if ta.change(posSign) != 0 and posSign != 0
+    tradesToday += 1
+
+// --- 11e. Brackets. ---
+// Two orders per side:
+//   X1 = the scale-out slice (limit at target 1) — shares the same protective stop.
+//   X2 = the runner (stop only) — becomes the breakeven/trail once target 1 trades.
+// While flat with an order resting, we pass the stop in TICKS via loss=, which needs no
+// fill price. The bracket therefore attaches the INSTANT the entry fills. No naked bar.
+inPosLong  = isLong  and not na(avgPrice)
+inPosShort = isShort and not na(avgPrice)
+pendTicks  = na(armStopTicks) ? calcStopTicks : armStopTicks
+
+if useScaleOut
+    strategy.exit("X1-L", from_entry = "LONG", qty_percent = scaleOutPct,
+         stop   = inPosLong ? stopLong : na,
+         loss   = inPosLong ? na : pendTicks,
+         limit  = inPosLong ? tp1Long : na,
+         profit = inPosLong ? na : pendTicks * tp1R,
+         comment_loss = "SL", comment_profit = "TP1",
+         alert_loss = msgCloseLong, alert_profit = msgPartLong)
+
+    strategy.exit("X1-S", from_entry = "SHORT", qty_percent = scaleOutPct,
+         stop   = inPosShort ? stopShort : na,
+         loss   = inPosShort ? na : pendTicks,
+         limit  = inPosShort ? tp1Short : na,
+         profit = inPosShort ? na : pendTicks * tp1R,
+         comment_loss = "SL", comment_profit = "TP1",
+         alert_loss = msgCloseShort, alert_profit = msgPartShort)
+
+// The runner. Stop-only: it exits on the trail, the EMA cross, or the session flatten.
+strategy.exit("X2-L", from_entry = "LONG",
+     stop = inPosLong ? stopLong : na,
+     loss = inPosLong ? na : pendTicks,
+     comment_loss = "TRAIL/SL", alert_loss = msgCloseLong)
+
+strategy.exit("X2-S", from_entry = "SHORT",
+     stop = inPosShort ? stopShort : na,
+     loss = inPosShort ? na : pendTicks,
+     comment_loss = "TRAIL/SL", alert_loss = msgCloseShort)
+
+
+// =====================================================================================
+//  12. VISUALS
+// =====================================================================================
+
+pF = plot(showEmas ? emaFast : na, "EMA Fast", color = color.new(color.aqua, 0), linewidth = 2)
+pS = plot(showEmas ? emaSlow : na, "EMA Slow", color = color.new(color.orange, 0), linewidth = 2)
+fill(pF, pS, color = showEmas ? (emaFast > emaSlow ? color.new(color.teal, 88) : color.new(color.red, 88)) : na, title = "Trend Fill")
+
+plot(showBaseline ? baseline : na, "Baseline EMA", color = color.new(color.gray, 20), linewidth = 2)
+
+// Green tint = regime gate open. No tint = the bot is sitting on its hands (correctly).
+bgcolor(showSessBg and sessionOk and regimeOk ? color.new(color.green, 93) : na, title = "Regime OK")
+bgcolor(showSessBg and sessionOk and not regimeOk ? color.new(color.gray, 94) : na, title = "Chop / No Trade")
+bgcolor(blackedOut ? color.new(color.purple, 92) : na, title = "Blackout")
+bgcolor(dayLockedOut ? color.new(color.red, 85) : na, title = "Locked Out")
+
+plot(showLevels and not isFlat ? (isLong ? stopLong : stopShort) : na, "Stop",
+     color = color.new(color.red, 0), style = plot.style_linebr, linewidth = 2)
+plot(showLevels and not isFlat and useScaleOut and not tp1Hit ? (isLong ? tp1Long : tp1Short) : na, "Target 1",
+     color = color.new(color.lime, 0), style = plot.style_linebr, linewidth = 1)
+
+// Armed-but-not-filled breakout level.
+plot(showLevels and armedDir != 0 and useTriggerBar ? armLevel : na, "Armed Trigger",
+     color = color.new(color.yellow, 0), style = plot.style_linebr, linewidth = 1)
+
+plotshape(armedDir == 1  and armedDir[1] != 1,  "Long Armed",  shape.triangleup,   location.belowbar, color.new(color.yellow, 0), size = size.tiny)
+plotshape(armedDir == -1 and armedDir[1] != -1, "Short Armed", shape.triangledown, location.abovebar, color.new(color.yellow, 0), size = size.tiny)
+
+// ---- Dashboard ----
+if showTable and barstate.islast
+    var table d = table.new(position.top_right, 2, 13, border_width = 1,
+         frame_color = color.new(color.gray, 50), frame_width = 1)
+    bg = color.new(color.black, 15)
+    w  = color.white
+    hdr = accountLocked ? color.new(color.red, 20) : dayLockedOut ? color.new(color.orange, 25) : color.new(color.blue, 25)
+
+    table.cell(d, 0, 0, "APEX TREND", bgcolor = hdr, text_color = w, text_size = size.small)
+    table.cell(d, 1, 0, syminfo.ticker, bgcolor = hdr, text_color = w, text_size = size.small)
+
+    table.cell(d, 0, 1, "Regime", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 1, not regimeOk ? "CHOP — stand down" : longRegimeOk ? "BULL TREND" : shortRegimeOk ? "BEAR TREND" : "MIXED",
+         bgcolor = bg, text_size = size.tiny,
+         text_color = not regimeOk ? color.gray : longRegimeOk ? color.lime : shortRegimeOk ? color.red : color.orange)
+
+    table.cell(d, 0, 2, "ER / ADX", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 2, str.tostring(er, "#.00") + " / " + str.tostring(adxVal, "#.0"),
+         bgcolor = bg, text_color = (erOk and adxOk) ? color.lime : color.orange, text_size = size.tiny)
+
+    armTxt = armedDir == 1 ? "ARMED LONG" : armedDir == -1 ? "ARMED SHORT" : "FLAT"
+    posTxt = isFlat ? armTxt : (isLong ? "LONG " : "SHORT ") + str.tostring(math.abs(strategy.position_size), "#")
+    table.cell(d, 0, 3, "Position", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 3, posTxt, bgcolor = bg, text_size = size.tiny,
+         text_color = isLong ? color.lime : isShort ? color.red : armedDir != 0 ? color.yellow : color.silver)
+
+    table.cell(d, 0, 4, "Open R", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 4, str.tostring(openR, "#.00") + "R" + (tp1Hit ? "  (TP1 ✓)" : ""),
+         bgcolor = bg, text_color = openR >= 0 ? color.lime : color.red, text_size = size.tiny)
+
+    table.cell(d, 0, 5, "Next Size", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 5, sizingOk ? str.tostring(calcQty) + " @ " + str.tostring(calcStopTicks, "#") + "t ($" + str.tostring(calcStopTicks * tickValue * calcQty, "#") + ")" : "BLOCKED — over risk cap",
+         bgcolor = bg, text_color = sizingOk ? w : color.red, text_size = size.tiny)
+
+    table.cell(d, 0, 6, "DD Cushion", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 6, useTrailDd ? "$" + str.tostring(ddCushion, "#") + " / $" + str.tostring(trailDdAmount, "#") : "off",
+         bgcolor = bg, text_size = size.tiny,
+         text_color = not useTrailDd ? color.silver : ddCushion <= ddSafetyBuffer ? color.red : ddCushion <= ddSafetyBuffer * 2 ? color.orange : color.lime)
+
+    table.cell(d, 0, 7, "Day P&L", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 7, "$" + str.tostring(dayPnl, "#.##"), bgcolor = bg,
+         text_color = dayPnl >= 0 ? color.lime : color.red, text_size = size.tiny)
+
+    table.cell(d, 0, 8, "Trades Today", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 8, str.tostring(tradesToday) + " / " + str.tostring(maxTradesDay),
+         bgcolor = bg, text_color = w, text_size = size.tiny)
+
+    table.cell(d, 0, 9, "Loss Streak", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 9, str.tostring(consecLosses) + " / " + str.tostring(maxConsecLoss),
+         bgcolor = bg, text_color = consecLosses >= maxConsecLoss ? color.red : consecLosses > 0 ? color.orange : color.lime, text_size = size.tiny)
+
+    table.cell(d, 0, 10, "Consistency", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 10, totalProfit > 0 ? str.tostring(consistencyNow, "#") + "% (want <" + str.tostring(consistencyPct, "#") + "%)" : "n/a",
+         bgcolor = bg, text_size = size.tiny,
+         text_color = totalProfit <= 0 ? color.silver : consistencyNow <= consistencyPct ? color.lime : color.orange)
+
+    table.cell(d, 0, 11, "Status", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 11, accountLocked ? "DD LOCK" : dayLockedOut ? "DAY LOCK" : not sessionOk ? "OUT OF SESSION" : "ARMED",
+         bgcolor = bg, text_size = size.tiny,
+         text_color = accountLocked ? color.red : dayLockedOut ? color.orange : not sessionOk ? color.silver : color.lime)
+
+    table.cell(d, 0, 12, "Bridge", bgcolor = bg, text_color = w, text_size = size.tiny)
+    table.cell(d, 1, 12, bridgeID == "YOUR_LICENSE_ID_HERE" ? "NOT SET" : "CONFIGURED",
+         bgcolor = bg, text_color = bridgeID == "YOUR_LICENSE_ID_HERE" ? color.orange : color.lime, text_size = size.tiny)
+
+
+// =====================================================================================
+//  BRIDGE NOTES — credentials, routing, and the parts nobody tells you
+// -------------------------------------------------------------------------------------
+//  ► PineConnector (the default message format above)
+//      Webhook URL : https://pineconnector.net/webhook  (verify the current URL in docs)
+//      Credential  : numeric License ID -> "⑧ Webhook" -> "Bridge License ID" input.
+//      THE CATCH   : PineConnector's execution engine is a MetaTrader 4/5 Expert Advisor.
+//                    If your futures broker is MT5-based, this is a drop-in. If you're on
+//                    Tradovate / Rithmic / NinjaTrader / IBKR — which is most Lucid-style
+//                    setups — there is no EA on that account and the message routes
+//                    NOWHERE. Perfectly formatted, completely inert. Use a bridge below.
+//
+//  ► TradersPost / PickMyTrade / TradeStation relays (real CME futures routing)
+//      Webhook URL : the account-specific URL from your bridge dashboard.
+//      Credential  : API key or URL-embedded token. Uncomment the JSON block in section
+//                    10 and paste your key at PASTE_YOUR_API_KEY_HERE.
+//      Note        : most want SL/TP as points or absolute prices. Swap hookSlPts for
+//                    f(stopLong) if yours wants absolute levels.
+//
+//  ► ALERT SETUP (identical for every bridge)
+//      Add Alert -> Condition: "Apex Trend — Lucid-Compliant Futures System"
+//                -> Trigger  : "Order fills only"
+//                -> Message  : {{strategy.order.alert_message}}
+//                -> Notifications: tick "Webhook URL", paste the endpoint.
+//      One alert covers entries, scale-outs, stops, trails and the EOD flatten.
+//
+//  ► ENTRY ORDERS ARE RESTING STOPS — what that means for your bridge
+//      TradingView holds the breakout order and fires the webhook at the moment it
+//      FILLS, so your bridge receives a market order. That's correct behaviour, but it
+//      means the fill happens at bridge latency, not at the exchange. On a fast breakout
+//      expect a tick or two of slippage versus the backtest. Budget for it: the
+//      slippage= setting in the strategy() header is there for exactly this.
+//
+//  ► TUNING ORDER (do it in this sequence, one variable at a time)
+//      1. Pick ONE instrument and ONE timeframe. 5m on MES is a sane starting point.
+//      2. Set $/tick correctly. Everything downstream is wrong if this is wrong.
+//      3. Tune the REGIME GATE first (erMin, adxMin). Aim for 1-3 trades a day. If
+//         you're getting 10, your filters are too loose and chop is eating you.
+//      4. Then tune atrStopMult. Then tp1R. Change ONE thing, re-run, write it down.
+//      5. Only after all that, touch risk %. Sizing is the last dial, not the first.
+//
+//  ► BEFORE REAL MONEY
+//      1. Two weeks minimum on SIM with the webhook live. Verify every fill matches.
+//      2. Confirm the broker-side bracket exists. TradingView is the brain; the stop
+//         resting at your broker is the seatbelt. If the webhook dies mid-trade, that
+//         stop is the only thing between you and an account-ending candle.
+//      3. Re-verify $/tick on every instrument switch. ES != MES != MBT, and getting
+//         that wrong silently multiplies your risk by 10.
+//      4. Read your firm's actual rule document and put THEIR numbers in section ⑦.
+//         The defaults here are sane, but they are not your contract.
+// =====================================================================================
